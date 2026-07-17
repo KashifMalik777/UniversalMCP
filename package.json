@@ -6,22 +6,29 @@
   "description": "Universal Mail MCP Server",
   "scripts": {
     "dev": "tsx watch src/index.ts",
+    "mcp": "tsx src/local/stdio.ts",
+    "imap": "tsx src/test-imap.ts",
     "build": "tsc",
     "start": "node dist/index.js",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "http": "tsx src/remote/http.ts",
+    "start:http": "node dist/remote/http.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.28.1",
     "dotenv": "^17.2.2",
     "express": "^5.1.0",
     "imapflow": "^1.1.1",
-    "mailparser": "^3.9.0",
+    "mailparser": "^3.9.14",
     "nodemailer": "^7.0.5",
     "zod": "^4.1.11"
   },
   "devDependencies": {
+    "@modelcontextprotocol/inspector": "^0.22.0",
     "@types/express": "^5.0.3",
+    "@types/mailparser": "^3.4.6",
     "@types/node": "^24.5.2",
+    "@types/nodemailer": "^8.0.1",
     "eslint": "^9.36.0",
     "prettier": "^3.6.2",
     "tsx": "^4.20.5",

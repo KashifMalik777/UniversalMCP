@@ -1,17 +1,16 @@
-import express from "express";
+import "dotenv/config";
+import express, { Request, Response } from "express";
 
 const app = express();
 
+app.use(express.json());
+
+app.get("/", (_req: Request, res: Response) => {
+  res.json({
+    name: "UniversalMCP",
+    status: "running",
+    version: "0.1.0",
+  });
+});
+
 const PORT = 3000;
-
-app.get("/", (_, res) => {
-    res.json({
-        project: "UniversalMCP",
-        status: "Running",
-        version: "0.1.0"
-    });
-});
-
-app.listen(PORT, () => {
-    console.log(`🚀 UniversalMCP running at http://localhost:${PORT}`);
-});
