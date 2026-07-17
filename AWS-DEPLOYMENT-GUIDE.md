@@ -244,3 +244,54 @@ perplexionmedia.com, www.perplexionmedia.com {
 
 Put your site files in `/var/www/site` and point the domain's A record at the
 same Elastic IP. One server, both jobs.
+
+---
+
+# ✅ DEPLOYED — live status & operations (completed)
+
+The server is live and connected to Claude. Reference details:
+
+- **Live MCP URL:** `https://mcp.perplexionmedia.com/mcp`
+- **Auth:** a secret token (in `MCP_AUTH_TOKEN` in the server's `.env`) is passed
+  as a `?token=...` query param in the connector URL. It can also be sent as an
+  `Authorization: Bearer <token>` or `x-mcp-token` header.
+- **Server:** AWS EC2 `t3.micro`, Ubuntu 24.04, region ap-south-1 (Mumbai).
+- **Elastic IP:** `13.206.4.189`
+- **Process manager:** pm2 (app name `universalmcp`), auto-starts on reboot via
+  the `pm2-ubuntu` systemd service.
+- **HTTPS:** Caddy (auto Let's Encrypt) reverse-proxies 443 → localhost:3000.
+- **DNS:** Namecheap A record `mcp` → `13.206.4.189`.
+- **Claude connector:** Settings → Connectors → "UniversalMCP Cloud".
+
+## Everyday operations (SSH to the box)
+
+```bash
+ssh -i universalmcp-key.pem ubuntu@13.206.4.189
+
+pm2 status                 # is it running?
+pm2 logs universalmcp      # live logs
+pm2 restart universalmcp   # restart
+```
+
+## Deploy a code update
+
+On your PC: commit + push to GitHub. Then on the server:
+
+```bash
+cd ~/UniversalMCP && git pull && npm ci && npm run build && pm2 restart universalmcp
+```
+
+## Rotate the auth token (if ever leaked)
+
+1. Generate a new token: `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`
+2. Edit `~/UniversalMCP/.env` → set the new `MCP_AUTH_TOKEN`.
+3. `pm2 restart universalmcp`
+4. Update the URL in the Claude connector (Settings → Connectors) with the new token.
+
+## Architecture recap
+
+Two transports share the same tools and EmailService:
+- `src/local/stdio.ts`  → local STDIO (Claude Desktop launches it directly).
+- `src/remote/http.ts`  → remote Streamable HTTP + token auth (runs on EC2).
+Both call `createMcpServer()` in `src/mcp/server.ts`, so all 10 tools stay
+identical across local and cloud.
