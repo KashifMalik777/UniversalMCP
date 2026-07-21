@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { emailService } from "../../services/email.service.js";
+import { guard, ok } from "../tool-result.js";
 
 export function registerListFoldersTool(server: McpServer) {
   server.registerTool(
@@ -12,21 +13,14 @@ export function registerListFoldersTool(server: McpServer) {
         "with their special-use type where available.",
       inputSchema: z.object({}),
     },
-    async () => {
-      console.error("list_folders invoked");
+    async () =>
+      guard("imap", async () => {
+        console.error("list_folders invoked");
 
-      try {
         const folders = await emailService.listFolders();
 
         if (folders.length === 0) {
-          return {
-            content: [
-              {
-                type: "text",
-                text: "No folders found.",
-              },
-            ],
-          };
+          return ok("No folders found.");
         }
 
         const output = folders
@@ -38,18 +32,7 @@ export function registerListFoldersTool(server: McpServer) {
           )
           .join("\n");
 
-        return {
-          content: [
-            {
-              type: "text",
-              text: output,
-            },
-          ],
-        };
-      } catch (error) {
-        console.error(error);
-        throw error;
-      }
-    }
+        return ok(output);
+      })
   );
 }

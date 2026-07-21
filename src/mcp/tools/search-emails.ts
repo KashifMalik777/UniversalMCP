@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { emailService } from "../../services/email.service.js";
+import { guard, ok } from "../tool-result.js";
 
 export function registerSearchEmailsTool(server: McpServer) {
   server.registerTool(
@@ -8,8 +9,9 @@ export function registerSearchEmailsTool(server: McpServer) {
     {
       title: "Search Emails",
       description:
-        "Search the inbox by sender, subject, keyword, and/or unread status. " +
-        "Any combination of filters can be used. Returns matching emails newest first.",
+        "Search a folder by sender, subject, keyword, and/or unread status. " +
+        "Any combination of filters can be used. Searches INBOX by default; " +
+        "use folder to search Sent, Drafts, Spam, Archive. Newest first.",
       inputSchema: z.object({
         from: z
           .string()
@@ -30,36 +32,38 @@ export function registerSearchEmailsTool(server: McpServer) {
         limit: z
           .number()
           .optional()
-          .describe("Maximum number of results to return (default 20)."),
+          .describe("Maximum number of results (default 20)."),
+        folder: z
+          .string()
+          .optional()
+          .describe(
+            "Mailbox to search: INBOX, Sent, Drafts, Spam, Archive. Default INBOX."
+          ),
       }),
     },
-    async (args) => {
-      console.error(`search_emails invoked: ${JSON.stringify(args)}`);
+    async (args) =>
+      guard("imap", async () => {
+        const folder = args?.folder ?? "INBOX";
+        console.error(`search_emails invoked: ${JSON.stringify(args)}`);
 
-      try {
         const results = await emailService.searchEmails({
           from: args?.from,
           subject: args?.subject,
           keyword: args?.keyword,
           unread: args?.unread,
           limit: args?.limit,
+          mailbox: folder,
         });
 
         if (results.length === 0) {
-          return {
-            content: [
-              {
-                type: "text",
-                text: "No emails matched your search.",
-              },
-            ],
-          };
+          return ok(`No emails in ${folder} matched your search.`);
         }
 
         const output = results
           .map(
             (mail) => `UID: ${mail.uid}
 From: ${mail.from}
+To: ${mail.to}
 Subject: ${mail.subject}
 Date: ${mail.date}
 Unread: ${mail.unread ? "Yes" : "No"}
@@ -67,18 +71,7 @@ Unread: ${mail.unread ? "Yes" : "No"}
           )
           .join("\n");
 
-        return {
-          content: [
-            {
-              type: "text",
-              text: output,
-            },
-          ],
-        };
-      } catch (error) {
-        console.error(error);
-        throw error;
-      }
-    }
+        return ok(`Folder: ${folder} (${results.length} match)\n\n${output}`);
+      })
   );
 }

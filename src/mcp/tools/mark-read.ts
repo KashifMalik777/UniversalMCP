@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { emailService } from "../../services/email.service.js";
+import { fail, guard, ok } from "../tool-result.js";
 
 export function registerMarkReadTool(server: McpServer) {
   server.registerTool(
@@ -10,28 +11,27 @@ export function registerMarkReadTool(server: McpServer) {
       description: "Mark an email as read (adds the Seen flag) by its UID.",
       inputSchema: z.object({
         uid: z.number().describe("UID of the email to mark as read."),
+        folder: z
+          .string()
+          .optional()
+          .describe("Mailbox containing the email (default INBOX)."),
       }),
     },
-    async ({ uid }) => {
-      console.error(`mark_read invoked (UID: ${uid})`);
+    async ({ uid, folder }) =>
+      guard("imap", async () => {
+        const mailbox = folder ?? "INBOX";
+        console.error(`mark_read invoked (UID: ${uid}, folder: ${mailbox})`);
 
-      try {
-        const result = await emailService.markRead(uid);
+        const result = await emailService.markRead(uid, mailbox);
 
-        return {
-          content: [
-            {
-              type: "text",
-              text: result.updated
-                ? `Email UID ${uid} marked as read.`
-                : `Could not mark UID ${uid} as read (email may not exist).`,
-            },
-          ],
-        };
-      } catch (error) {
-        console.error(error);
-        throw error;
-      }
-    }
+        if (!result.updated) {
+          return fail(
+            "NOT_FOUND",
+            `Could not mark UID ${uid} as read in ${mailbox} (it may not exist).`
+          );
+        }
+
+        return ok(`Email UID ${uid} in ${mailbox} marked as read.`);
+      })
   );
 }
