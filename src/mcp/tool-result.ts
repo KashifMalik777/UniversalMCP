@@ -119,6 +119,17 @@ export async function guard(
   try {
     return await fn();
   } catch (error) {
+    // SendBlockedError carries its own stable code + structured data.
+    if (
+      error instanceof Error &&
+      error.name === "SendBlockedError" &&
+      "code" in error
+    ) {
+      const e = error as Error & { code: string; data?: Record<string, unknown> };
+      console.error(`[${e.code}]`, e.message);
+      return fail(e.code, e.message, e.data ?? {});
+    }
+
     const { code, detail } = classifyError(error, context);
     console.error(`[${code}]`, detail);
     return fail(code, detail);

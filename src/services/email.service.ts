@@ -1,9 +1,23 @@
 import { ImapFlow } from "imapflow";
-import { simpleParser } from "mailparser";
+import { simpleParser, ParsedMail } from "mailparser";
 import nodemailer, { Transporter } from "nodemailer";
 import MailComposer from "nodemailer/lib/mail-composer/index.js";
 import { randomUUID } from "node:crypto";
+import { readFile, writeFile } from "node:fs/promises";
 import { sendLog, SendLogEntry } from "./send-log.service.js";
+import { suppression } from "./suppression.service.js";
+import { validation } from "./validation.service.js";
+import { bounces, BounceInfo, OptOutInfo } from "./bounce.service.js";
+import { queue } from "./queue.service.js";
+import { withRetry } from "../util/retry.js";
+import { render, findUnfilled } from "../util/template.js";
+
+export interface AttachmentInput {
+  filename: string;
+  content_base64?: string;
+  path?: string;
+  contentType?: string;
+}
 
 export interface SendOptions {
   to: string;
@@ -13,6 +27,13 @@ export interface SendOptions {
   cc?: string;
   bcc?: string;
   idempotencyKey?: string;
+  replyTo?: string;
+  listUnsubscribe?: string;
+  attachments?: AttachmentInput[];
+  variables?: Record<string, string>;
+  dryRun?: boolean;
+  skipValidation?: boolean;
+  recipientTimezone?: string;
 }
 
 export interface SearchOptions {
@@ -26,6 +47,8 @@ export interface SearchOptions {
 
 export interface SendResult {
   duplicate: boolean;
+  dryRun?: boolean;
+  preview?: string;
   messageId: string;
   accepted: string[];
   rejected: string[];
@@ -37,6 +60,19 @@ export interface SendResult {
   subject: string;
   to: string;
   previous?: SendLogEntry;
+  warnings: string[];
+}
+
+/** Thrown for conditions the caller must see as a structured error. */
+export class SendBlockedError extends Error {
+  constructor(
+    public code: string,
+    message: string,
+    public data: Record<string, unknown> = {}
+  ) {
+    super(message);
+    this.name = "SendBlockedError";
+  }
 }
 
 export class EmailService {
@@ -45,12 +81,10 @@ export class EmailService {
       host: process.env.IMAP_HOST!,
       port: Number(process.env.IMAP_PORT),
       secure: true,
-
       auth: {
         user: process.env.EMAIL!,
         pass: process.env.EMAIL_PASSWORD!,
       },
-
       logger: false,
     });
   }
@@ -61,14 +95,45 @@ export class EmailService {
     return nodemailer.createTransport({
       host: process.env.SMTP_HOST!,
       port,
-      // Port 465 uses implicit TLS; 587/25 use STARTTLS.
       secure: port === 465,
-
       auth: {
         user: process.env.SMTP_USER || process.env.EMAIL!,
         pass: process.env.SMTP_PASSWORD || process.env.EMAIL_PASSWORD!,
       },
     });
+  }
+
+  /** Run an operation against a connected IMAP client, with retry. */
+  private async withImap<T>(
+    fn: (client: ImapFlow) => Promise<T>,
+    label = "imap"
+  ): Promise<T> {
+    return withRetry(async () => {
+      const client = this.createClient();
+      try {
+        await client.connect();
+        return await fn(client);
+      } finally {
+        try {
+          await client.logout();
+        } catch {}
+      }
+    }, { label });
+  }
+
+  /** Run an operation inside a locked mailbox. */
+  private async withMailbox<T>(
+    mailbox: string,
+    fn: (client: ImapFlow) => Promise<T>
+  ): Promise<T> {
+    return this.withImap(async (client) => {
+      const lock = await client.getMailboxLock(mailbox);
+      try {
+        return await fn(client);
+      } finally {
+        lock.release();
+      }
+    }, `imap:${mailbox}`);
   }
 
   private formatAddresses(addresses: any): string {
@@ -88,20 +153,12 @@ export class EmailService {
       .join(", ");
   }
 
-  /**
-   * Normalise the References header into a single space-delimited string.
-   * mailparser can return this as a string or an array of strings.
-   */
   private normalizeReferences(references: unknown): string {
     if (!references) return "";
     if (Array.isArray(references)) return references.filter(Boolean).join(" ");
     return String(references);
   }
 
-  /**
-   * Build the From field. When FROM_NAME is set, mail clients show a friendly
-   * display name (e.g. "Kashif Malik") instead of a bare address.
-   */
   private fromField(): string | { name: string; address: string } {
     const name = process.env.FROM_NAME;
     const address = process.env.EMAIL!;
@@ -110,22 +167,43 @@ export class EmailService {
 
   private splitAddresses(value?: string): string[] {
     if (!value) return [];
-    return value
-      .split(",")
-      .map((a) => a.trim())
-      .filter(Boolean);
+    return value.split(",").map((a) => a.trim()).filter(Boolean);
   }
 
   private newMessageId(): string {
-    const domain = (process.env.EMAIL ?? "localhost").split("@")[1] ?? "localhost";
+    const domain =
+      (process.env.EMAIL ?? "localhost").split("@")[1] ?? "localhost";
     return `<${randomUUID()}@${domain}>`;
   }
 
-  /**
-   * Compile the message to raw MIME bytes ONCE. We then hand the exact same
-   * bytes to SMTP and to the IMAP "Sent" append, so the stored copy is
-   * byte-identical to what the recipient received.
-   */
+  private async buildAttachments(inputs?: AttachmentInput[]) {
+    if (!inputs?.length) return undefined;
+
+    return Promise.all(
+      inputs.map(async (a) => {
+        if (a.content_base64) {
+          return {
+            filename: a.filename,
+            content: Buffer.from(a.content_base64, "base64"),
+            contentType: a.contentType,
+          };
+        }
+        if (a.path) {
+          return {
+            filename: a.filename,
+            content: await readFile(a.path),
+            contentType: a.contentType,
+          };
+        }
+        throw new SendBlockedError(
+          "VALIDATION_ERROR",
+          `Attachment "${a.filename}" needs either content_base64 or path.`
+        );
+      })
+    );
+  }
+
+  /** Compile the message to raw MIME bytes exactly once. */
   private async buildRaw(options: {
     to: string;
     subject: string;
@@ -136,18 +214,32 @@ export class EmailService {
     messageId: string;
     inReplyTo?: string;
     references?: string;
+    replyTo?: string;
+    listUnsubscribe?: string;
+    attachments?: AttachmentInput[];
   }): Promise<Buffer> {
+    const headers: Record<string, string> = {};
+    if (options.listUnsubscribe) {
+      headers["List-Unsubscribe"] = options.listUnsubscribe.startsWith("<")
+        ? options.listUnsubscribe
+        : `<${options.listUnsubscribe}>`;
+      headers["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click";
+    }
+
     const composer = new MailComposer({
       from: this.fromField(),
       to: options.to,
       cc: options.cc,
       bcc: options.bcc,
+      replyTo: options.replyTo || process.env.REPLY_TO || undefined,
       subject: options.subject,
       text: options.text,
       html: options.html,
       messageId: options.messageId,
       inReplyTo: options.inReplyTo,
       references: options.references,
+      attachments: await this.buildAttachments(options.attachments),
+      headers: Object.keys(headers).length ? headers : undefined,
     });
 
     return new Promise<Buffer>((resolve, reject) => {
@@ -158,55 +250,35 @@ export class EmailService {
     });
   }
 
-  /**
-   * Locate a mailbox path by its IMAP special-use flag (e.g. "\\Drafts",
-   * "\\Sent"). Returns null if the server exposes no such mailbox.
-   */
   private async findMailboxBySpecialUse(
     client: ImapFlow,
     specialUse: string
   ): Promise<string | null> {
     const list = await client.list();
-
     for (const box of list) {
-      if (box.specialUse === specialUse) {
-        return box.path;
-      }
+      if (box.specialUse === specialUse) return box.path;
     }
-
     return null;
   }
 
-  /**
-   * Store a copy of an outgoing message in the Sent folder, flagged \\Seen.
-   * Without this there is no record on the mail server of anything we send.
-   */
   private async appendToSent(
     raw: Buffer
   ): Promise<{ mailbox: string; uid?: number }> {
-    const client = this.createClient();
-
-    try {
-      await client.connect();
-
+    return this.withImap(async (client) => {
       const path =
         (await this.findMailboxBySpecialUse(client, "\\Sent")) ?? "Sent";
-
       const result = await client.append(path, raw, ["\\Seen"]);
-
       return {
         mailbox: path,
         uid: result && typeof result === "object" ? result.uid : undefined,
       };
-    } finally {
-      try {
-        await client.logout();
-      } catch {}
-    }
+    }, "imap:append-sent");
   }
 
   /**
-   * Shared send pipeline: idempotency guard → SMTP → Sent copy → send log.
+   * The single send pipeline every outgoing message goes through:
+   * template → validation → suppression → cap/window → idempotency →
+   * SMTP → Sent copy → send log.
    */
   private async dispatch(params: {
     to: string;
@@ -217,15 +289,85 @@ export class EmailService {
     bcc?: string;
     inReplyTo?: string;
     references?: string;
+    replyTo?: string;
+    listUnsubscribe?: string;
+    attachments?: AttachmentInput[];
+    variables?: Record<string, string>;
     idempotencyKey?: string;
+    dryRun?: boolean;
+    skipValidation?: boolean;
+    recipientTimezone?: string;
   }): Promise<SendResult> {
-    const key = sendLog.buildKey(
-      params.to,
-      params.subject,
-      params.idempotencyKey
-    );
+    const warnings: string[] = [];
 
-    // 1. Refuse a duplicate send inside the window.
+    // 1. Template substitution + unfilled-placeholder guard.
+    const subject = render(params.subject, params.variables) ?? params.subject;
+    const text = render(params.text, params.variables);
+    const html = render(params.html, params.variables);
+
+    const unfilled = findUnfilled(subject, text, html);
+    if (unfilled.length > 0) {
+      throw new SendBlockedError(
+        "UNFILLED_PLACEHOLDER",
+        `Refusing to send: unfilled placeholders remain: ${unfilled
+          .map((u) => `{{${u}}}`)
+          .join(", ")}`,
+        { unfilled }
+      );
+    }
+
+    // 2. Suppression list — never email a suppressed address.
+    const allRecipients = [params.to, params.cc, params.bcc]
+      .filter(Boolean)
+      .join(", ");
+    const blocked = await suppression.checkList(allRecipients);
+    if (blocked.length > 0) {
+      throw new SendBlockedError(
+        "SUPPRESSED_RECIPIENT",
+        `Refusing to send: ${blocked
+          .map((b) => `${b.email} (${b.reason})`)
+          .join(", ")} on the suppression list.`,
+        { suppressed: blocked }
+      );
+    }
+
+    // 3. Pre-send validation (syntax + MX).
+    if (!params.skipValidation && process.env.VALIDATE_BEFORE_SEND !== "false") {
+      const results = await validation.validateList(params.to);
+      const bad = results.filter((r) => !r.valid);
+      if (bad.length > 0) {
+        throw new SendBlockedError(
+          "INVALID_RECIPIENT",
+          `Refusing to send to invalid address(es): ${bad
+            .map((b) => `${b.email} — ${b.reason}`)
+            .join("; ")}`,
+          { invalid: bad }
+        );
+      }
+    }
+
+    // 4. Daily cap.
+    const cap = await queue.checkDailyCap();
+    if (!cap.allowed) {
+      throw new SendBlockedError(
+        "DAILY_CAP_REACHED",
+        `Daily send cap reached (${cap.sent}/${cap.cap}). Raise DAILY_SEND_CAP or schedule for tomorrow.`,
+        { sent: cap.sent, cap: cap.cap }
+      );
+    }
+
+    // 5. Send-window guard (warn by default, block if enforced).
+    const window = queue.checkSendWindow(params.recipientTimezone);
+    if (!window.inWindow) {
+      const msg = `Outside send window: local time ${window.localHour}:00 in ${window.timezone}.`;
+      if (window.enforced) {
+        throw new SendBlockedError("OUTSIDE_SEND_WINDOW", msg, window);
+      }
+      warnings.push(msg);
+    }
+
+    // 6. Idempotency.
+    const key = sendLog.buildKey(params.to, subject, params.idempotencyKey);
     const previous = await sendLog.findRecentSend(key);
     if (previous) {
       await sendLog.record({
@@ -234,7 +376,7 @@ export class EmailService {
         to: params.to,
         cc: params.cc,
         bcc: params.bcc,
-        subject: params.subject,
+        subject,
         idempotencyKey: key,
         detail: `Blocked: already sent at ${previous.timestamp}`,
       });
@@ -247,14 +389,39 @@ export class EmailService {
         response: previous.smtpResponse ?? "",
         savedToSent: previous.savedToSent ?? false,
         idempotencyKey: key,
-        subject: params.subject,
+        subject,
         to: params.to,
         previous,
+        warnings,
       };
     }
 
     const messageId = this.newMessageId();
-    const raw = await this.buildRaw({ ...params, messageId });
+    const raw = await this.buildRaw({
+      ...params,
+      subject,
+      text,
+      html,
+      messageId,
+    });
+
+    // 7. Dry run — show exactly what would go out, send nothing.
+    if (params.dryRun) {
+      return {
+        duplicate: false,
+        dryRun: true,
+        preview: raw.toString("utf8").slice(0, 4000),
+        messageId,
+        accepted: [],
+        rejected: [],
+        response: "DRY RUN — nothing was sent",
+        savedToSent: false,
+        idempotencyKey: key,
+        subject,
+        to: params.to,
+        warnings,
+      };
+    }
 
     const envelopeTo = [
       ...this.splitAddresses(params.to),
@@ -265,14 +432,15 @@ export class EmailService {
     const transport = this.createTransport();
 
     try {
-      // 2. Send the exact raw bytes.
-      const info = await transport.sendMail({
-        envelope: { from: process.env.EMAIL!, to: envelopeTo },
-        raw,
-      });
+      const info = await withRetry(
+        () =>
+          transport.sendMail({
+            envelope: { from: process.env.EMAIL!, to: envelopeTo },
+            raw,
+          }),
+        { label: "smtp:send" }
+      );
 
-      // 3. Save a copy to Sent. A failure here must NOT fail the send —
-      //    the mail is already gone — but it is recorded loudly.
       let savedToSent = false;
       let sentMailbox: string | undefined;
       let sentCopyError: string | undefined;
@@ -286,14 +454,13 @@ export class EmailService {
         console.error("Sent-copy append failed:", sentCopyError);
       }
 
-      // 4. Record it in our own log.
       await sendLog.record({
         timestamp: new Date().toISOString(),
         status: "sent",
         to: params.to,
         cc: params.cc,
         bcc: params.bcc,
-        subject: params.subject,
+        subject,
         messageId,
         smtpResponse: info.response,
         accepted: (info.accepted ?? []).map(String),
@@ -313,8 +480,9 @@ export class EmailService {
         sentMailbox,
         sentCopyError,
         idempotencyKey: key,
-        subject: params.subject,
+        subject,
         to: params.to,
+        warnings,
       };
     } catch (error) {
       await sendLog.record({
@@ -323,7 +491,7 @@ export class EmailService {
         to: params.to,
         cc: params.cc,
         bcc: params.bcc,
-        subject: params.subject,
+        subject,
         messageId,
         idempotencyKey: key,
         detail: error instanceof Error ? error.message : String(error),
@@ -334,179 +502,184 @@ export class EmailService {
     }
   }
 
-  /**
-   * List the most recent messages in a mailbox (INBOX by default).
-   */
+  // ---------- Reading ----------
+
   async listInbox(limit = 10, mailbox = "INBOX") {
-    const client = this.createClient();
+    return this.withMailbox(mailbox, async (client) => {
+      const messages = [];
 
-    try {
-      await client.connect();
-
-      const lock = await client.getMailboxLock(mailbox);
-
-      try {
-        const messages = [];
-
-        for await (const msg of client.fetch("1:*", {
-          envelope: true,
-          uid: true,
-          flags: true,
-        })) {
-          messages.push({
-            uid: msg.uid,
-            from: msg.envelope?.from?.[0]?.address ?? "",
-            to: msg.envelope?.to?.[0]?.address ?? "",
-            subject: msg.envelope?.subject ?? "",
-            date: msg.envelope?.date,
-            unread: !(msg.flags?.has("\\Seen") ?? false),
-          });
-        }
-
-        return messages.slice(-limit).reverse();
-      } finally {
-        lock.release();
+      for await (const msg of client.fetch("1:*", {
+        envelope: true,
+        uid: true,
+        flags: true,
+      })) {
+        messages.push({
+          uid: msg.uid,
+          from: msg.envelope?.from?.[0]?.address ?? "",
+          to: msg.envelope?.to?.[0]?.address ?? "",
+          subject: msg.envelope?.subject ?? "",
+          date: msg.envelope?.date,
+          unread: !(msg.flags?.has("\\Seen") ?? false),
+        });
       }
-    } finally {
-      try {
-        await client.logout();
-      } catch {}
-    }
+
+      return messages.slice(-limit).reverse();
+    });
   }
 
   async readEmail(uid: number, mailbox = "INBOX") {
-    const client = this.createClient();
+    return this.withMailbox(mailbox, async (client) => {
+      const message = await client.fetchOne(
+        uid.toString(),
+        { uid: true, envelope: true, source: true, flags: true },
+        { uid: true }
+      );
 
-    try {
-      await client.connect();
+      if (!message || !message.source) return null;
 
-      const lock = await client.getMailboxLock(mailbox);
+      const parsed = await simpleParser(message.source);
 
-      try {
-        const message = await client.fetchOne(
-          uid.toString(),
-          {
-            uid: true,
-            envelope: true,
-            source: true,
-            flags: true,
-          },
-          { uid: true }
-        );
-
-        if (!message || !message.source) {
-          return null;
-        }
-
-        const parsed = await simpleParser(message.source);
-
-        return {
-          uid: message.uid,
-          mailbox,
-          from: this.formatAddresses(parsed.from),
-          to: this.formatAddresses(parsed.to),
-          cc: this.formatAddresses(parsed.cc),
-          subject: parsed.subject ?? "",
-          date: parsed.date,
-          text: parsed.text ?? "",
-          html: typeof parsed.html === "string" ? parsed.html : "",
-          unread: !(message.flags?.has("\\Seen") ?? false),
-          messageId: parsed.messageId ?? "",
-          inReplyTo: parsed.inReplyTo ?? "",
-          references: parsed.references ?? [],
-        };
-      } finally {
-        lock.release();
-      }
-    } finally {
-      try {
-        await client.logout();
-      } catch {}
-    }
+      return {
+        uid: message.uid,
+        mailbox,
+        from: this.formatAddresses(parsed.from),
+        to: this.formatAddresses(parsed.to),
+        cc: this.formatAddresses(parsed.cc),
+        subject: parsed.subject ?? "",
+        date: parsed.date,
+        text: parsed.text ?? "",
+        html: typeof parsed.html === "string" ? parsed.html : "",
+        unread: !(message.flags?.has("\\Seen") ?? false),
+        messageId: parsed.messageId ?? "",
+        inReplyTo: parsed.inReplyTo ?? "",
+        references: parsed.references ?? [],
+        attachments: (parsed.attachments ?? []).map((a, i) => ({
+          index: i,
+          filename: a.filename ?? `attachment-${i}`,
+          contentType: a.contentType,
+          size: a.size,
+        })),
+      };
+    });
   }
 
-  /**
-   * Search a mailbox by sender, subject, free-text keyword and/or unread state.
-   * Any combination of criteria may be supplied; with none, the most recent
-   * messages are returned. Newest results come first.
-   */
   async searchEmails(options: SearchOptions) {
     const { from, subject, keyword, unread, mailbox = "INBOX" } = options;
     const limit = options.limit ?? 20;
 
-    const client = this.createClient();
+    return this.withMailbox(mailbox, async (client) => {
+      const query: Record<string, unknown> = {};
 
-    try {
-      await client.connect();
+      if (from) query.from = from;
+      if (subject) query.subject = subject;
+      if (keyword) query.body = keyword;
+      if (unread) query.seen = false;
+      if (Object.keys(query).length === 0) query.all = true;
 
-      const lock = await client.getMailboxLock(mailbox);
+      const uids = await client.search(query, { uid: true });
+      if (!uids || uids.length === 0) return [];
 
-      try {
-        const query: Record<string, unknown> = {};
+      const selected = uids.slice(-limit);
+      const messages = [];
 
-        if (from) query.from = from;
-        if (subject) query.subject = subject;
-        if (keyword) query.body = keyword;
-        if (unread) query.seen = false;
-
-        if (Object.keys(query).length === 0) query.all = true;
-
-        const uids = await client.search(query, { uid: true });
-
-        if (!uids || uids.length === 0) {
-          return [];
-        }
-
-        // Take the most recent matches (highest UIDs) and cap to the limit.
-        const selected = uids.slice(-limit);
-
-        const messages = [];
-
-        for await (const msg of client.fetch(
-          selected,
-          { envelope: true, uid: true, flags: true },
-          { uid: true }
-        )) {
-          messages.push({
-            uid: msg.uid,
-            from: msg.envelope?.from?.[0]?.address ?? "",
-            to: msg.envelope?.to?.[0]?.address ?? "",
-            subject: msg.envelope?.subject ?? "",
-            date: msg.envelope?.date,
-            unread: !(msg.flags?.has("\\Seen") ?? false),
-          });
-        }
-
-        return messages.reverse();
-      } finally {
-        lock.release();
+      for await (const msg of client.fetch(
+        selected,
+        { envelope: true, uid: true, flags: true },
+        { uid: true }
+      )) {
+        messages.push({
+          uid: msg.uid,
+          from: msg.envelope?.from?.[0]?.address ?? "",
+          to: msg.envelope?.to?.[0]?.address ?? "",
+          subject: msg.envelope?.subject ?? "",
+          date: msg.envelope?.date,
+          unread: !(msg.flags?.has("\\Seen") ?? false),
+        });
       }
-    } finally {
-      try {
-        await client.logout();
-      } catch {}
-    }
-  }
 
-  /**
-   * Send a new email: idempotency-guarded, saved to Sent, and logged.
-   */
-  async sendEmail(options: SendOptions): Promise<SendResult> {
-    return this.dispatch({
-      to: options.to,
-      subject: options.subject,
-      text: options.text,
-      html: options.html,
-      cc: options.cc,
-      bcc: options.bcc,
-      idempotencyKey: options.idempotencyKey,
+      return messages.reverse();
     });
   }
 
-  /**
-   * Reply to an existing email, preserving conversation threading
-   * (In-Reply-To / References) and prefixing the subject with "Re:".
-   */
+  /** Pull a whole conversation rather than a single message. */
+  async getThread(uid: number, mailbox = "INBOX") {
+    const seed = await this.readEmail(uid, mailbox);
+    if (!seed) return null;
+
+    const base = seed.subject.replace(/^((re|fwd?|fw)\s*:\s*)+/i, "").trim();
+
+    const related = await this.searchEmails({
+      subject: base,
+      mailbox,
+      limit: 50,
+    });
+
+    // Also look in Sent so our own replies appear in the thread.
+    let sent: Awaited<ReturnType<typeof this.searchEmails>> = [];
+    try {
+      sent = await this.searchEmails({ subject: base, mailbox: "Sent", limit: 50 });
+    } catch {
+      // Sent may not exist / be searchable; ignore.
+    }
+
+    const combined = [
+      ...related.map((m) => ({ ...m, mailbox })),
+      ...sent.map((m) => ({ ...m, mailbox: "Sent" })),
+    ].sort((a, b) => {
+      const at = a.date ? new Date(a.date).getTime() : 0;
+      const bt = b.date ? new Date(b.date).getTime() : 0;
+      return at - bt;
+    });
+
+    return { baseSubject: base, count: combined.length, messages: combined };
+  }
+
+  async listAttachments(uid: number, mailbox = "INBOX") {
+    const email = await this.readEmail(uid, mailbox);
+    return email?.attachments ?? [];
+  }
+
+  /** Download one attachment; optionally write it to disk on the server. */
+  async downloadAttachment(
+    uid: number,
+    index: number,
+    mailbox = "INBOX",
+    savePath?: string
+  ) {
+    return this.withMailbox(mailbox, async (client) => {
+      const message = await client.fetchOne(
+        uid.toString(),
+        { uid: true, source: true },
+        { uid: true }
+      );
+      if (!message || !message.source) return null;
+
+      const parsed: ParsedMail = await simpleParser(message.source);
+      const att = parsed.attachments?.[index];
+      if (!att) return null;
+
+      if (savePath) {
+        await writeFile(savePath, att.content);
+      }
+
+      return {
+        filename: att.filename ?? `attachment-${index}`,
+        contentType: att.contentType,
+        size: att.size,
+        savedTo: savePath,
+        contentBase64: savePath
+          ? undefined
+          : att.content.toString("base64").slice(0, 2_000_000),
+      };
+    });
+  }
+
+  // ---------- Sending ----------
+
+  async sendEmail(options: SendOptions): Promise<SendResult> {
+    return this.dispatch({ ...options });
+  }
+
   async replyEmail(
     uid: number,
     body: string,
@@ -515,13 +688,13 @@ export class EmailService {
       replyAll?: boolean;
       mailbox?: string;
       idempotencyKey?: string;
+      variables?: Record<string, string>;
+      dryRun?: boolean;
+      attachments?: AttachmentInput[];
     } = {}
   ): Promise<SendResult | null> {
     const original = await this.readEmail(uid, options.mailbox ?? "INBOX");
-
-    if (!original) {
-      return null;
-    }
+    if (!original) return null;
 
     const subject = /^re:/i.test(original.subject)
       ? original.subject
@@ -535,8 +708,6 @@ export class EmailService {
       .join(" ")
       .trim();
 
-    // Reply to the original sender; when replyAll is set, also copy the
-    // original recipients and Cc list (minus our own address).
     const self = (process.env.EMAIL ?? "").toLowerCase();
     let cc: string | undefined;
 
@@ -560,32 +731,29 @@ export class EmailService {
       inReplyTo: original.messageId || undefined,
       references: references || undefined,
       idempotencyKey: options.idempotencyKey,
+      variables: options.variables,
+      dryRun: options.dryRun,
+      attachments: options.attachments,
     });
   }
 
-  /**
-   * Compose an RFC 822 message and store it in the Drafts mailbox with the
-   * \\Draft flag so the user can review it before sending.
-   */
   async saveDraft(options: SendOptions) {
     const raw = await this.buildRaw({
       to: options.to,
-      subject: options.subject,
-      text: options.text,
-      html: options.html,
+      subject: render(options.subject, options.variables) ?? options.subject,
+      text: render(options.text, options.variables),
+      html: render(options.html, options.variables),
       cc: options.cc,
       bcc: options.bcc,
+      replyTo: options.replyTo,
+      listUnsubscribe: options.listUnsubscribe,
+      attachments: options.attachments,
       messageId: this.newMessageId(),
     });
 
-    const client = this.createClient();
-
-    try {
-      await client.connect();
-
+    return this.withImap(async (client) => {
       const draftsPath =
         (await this.findMailboxBySpecialUse(client, "\\Drafts")) ?? "Drafts";
-
       const result = await client.append(draftsPath, raw, ["\\Draft"]);
 
       return {
@@ -594,12 +762,83 @@ export class EmailService {
         subject: options.subject,
         to: options.to,
       };
-    } finally {
-      try {
-        await client.logout();
-      } catch {}
-    }
+    }, "imap:append-draft");
   }
+
+  /** Send an existing draft, then remove it from Drafts. */
+  async sendDraft(uid: number, deleteAfter = true) {
+    const draftsPath = await this.withImap(
+      async (client) =>
+        (await this.findMailboxBySpecialUse(client, "\\Drafts")) ?? "Drafts",
+      "imap:find-drafts"
+    );
+
+    const draft = await this.readEmail(uid, draftsPath);
+    if (!draft) return null;
+
+    if (!draft.to) {
+      throw new SendBlockedError(
+        "VALIDATION_ERROR",
+        `Draft UID ${uid} has no recipient.`
+      );
+    }
+
+    const result = await this.dispatch({
+      to: draft.to,
+      subject: draft.subject,
+      text: draft.text || undefined,
+      html: draft.html || undefined,
+      cc: draft.cc || undefined,
+    });
+
+    let deleted = false;
+    if (deleteAfter && !result.duplicate) {
+      try {
+        await this.deleteEmail(uid, draftsPath);
+        deleted = true;
+      } catch (err) {
+        console.error("Failed to delete draft after send:", err);
+      }
+    }
+
+    return { ...result, draftUid: uid, draftDeleted: deleted, draftsPath };
+  }
+
+  /** Queue a send for later. Backed by disk, survives restarts. */
+  async scheduleSend(sendAt: Date, options: SendOptions) {
+    if (Number.isNaN(sendAt.getTime())) {
+      throw new SendBlockedError("VALIDATION_ERROR", "Invalid send_at date.");
+    }
+    if (sendAt.getTime() < Date.now() - 60_000) {
+      throw new SendBlockedError(
+        "VALIDATION_ERROR",
+        `send_at (${sendAt.toISOString()}) is in the past.`
+      );
+    }
+
+    // Fail fast on suppressed recipients rather than at delivery time.
+    const blocked = await suppression.checkList(options.to);
+    if (blocked.length > 0) {
+      throw new SendBlockedError(
+        "SUPPRESSED_RECIPIENT",
+        `Cannot schedule: ${blocked.map((b) => b.email).join(", ")} suppressed.`,
+        { suppressed: blocked }
+      );
+    }
+
+    return queue.enqueue(sendAt, {
+      to: options.to,
+      subject: options.subject,
+      text: options.text,
+      html: options.html,
+      cc: options.cc,
+      bcc: options.bcc,
+      replyTo: options.replyTo,
+      idempotencyKey: options.idempotencyKey,
+    });
+  }
+
+  // ---------- Mailbox management ----------
 
   async markRead(uid: number, mailbox = "INBOX") {
     return this.setSeen(uid, true, mailbox);
@@ -610,60 +849,126 @@ export class EmailService {
   }
 
   private async setSeen(uid: number, seen: boolean, mailbox: string) {
-    const client = this.createClient();
-
-    try {
-      await client.connect();
-
-      const lock = await client.getMailboxLock(mailbox);
-
-      try {
-        const ok = seen
-          ? await client.messageFlagsAdd(uid.toString(), ["\\Seen"], {
-              uid: true,
-            })
-          : await client.messageFlagsRemove(uid.toString(), ["\\Seen"], {
-              uid: true,
-            });
-
-        return { uid, seen, updated: ok, mailbox };
-      } finally {
-        lock.release();
-      }
-    } finally {
-      try {
-        await client.logout();
-      } catch {}
-    }
+    return this.withMailbox(mailbox, async (client) => {
+      const ok = seen
+        ? await client.messageFlagsAdd(uid.toString(), ["\\Seen"], { uid: true })
+        : await client.messageFlagsRemove(uid.toString(), ["\\Seen"], {
+            uid: true,
+          });
+      return { uid, seen, updated: ok, mailbox };
+    });
   }
 
-  /**
-   * List all mailboxes/folders on the account with any special-use flags.
-   */
+  async deleteEmail(uid: number, mailbox = "INBOX") {
+    return this.withMailbox(mailbox, async (client) => {
+      const ok = await client.messageDelete(uid.toString(), { uid: true });
+      return { uid, mailbox, deleted: ok };
+    });
+  }
+
+  async moveEmail(uid: number, target: string, mailbox = "INBOX") {
+    return this.withMailbox(mailbox, async (client) => {
+      const res = await client.messageMove(uid.toString(), target, {
+        uid: true,
+      });
+      return { uid, from: mailbox, to: target, moved: Boolean(res) };
+    });
+  }
+
   async listFolders() {
-    const client = this.createClient();
-
-    try {
-      await client.connect();
-
+    return this.withImap(async (client) => {
       const list = await client.list();
-
       return list.map((box) => ({
         path: box.path,
         name: box.name,
         specialUse: box.specialUse ?? "",
         subscribed: box.subscribed ?? false,
       }));
-    } finally {
-      try {
-        await client.logout();
-      } catch {}
-    }
+    }, "imap:list-folders");
   }
 
+  // ---------- Bounces & opt-outs ----------
+
   /**
-   * Verify SMTP auth, IMAP auth and folder listing in one call.
+   * Scan a mailbox for delivery failures and opt-out replies.
+   * Hard bounces and opt-outs are added to the suppression list.
    */
+  async scanBouncesAndOptOuts(options: {
+    mailbox?: string;
+    limit?: number;
+    autoSuppress?: boolean;
+  } = {}) {
+    const mailbox = options.mailbox ?? "INBOX";
+    const limit = options.limit ?? 50;
+    const autoSuppress = options.autoSuppress ?? true;
+
+    const recent = await this.listInbox(limit, mailbox);
+
+    const found: BounceInfo[] = [];
+    const optOuts: OptOutInfo[] = [];
+    const suppressed: string[] = [];
+
+    for (const msg of recent) {
+      if (!msg.uid) continue;
+
+      const isBounce = bounces.isBounceMessage(msg.from, msg.subject);
+      const full = await this.readEmail(msg.uid, mailbox);
+      if (!full) continue;
+
+      const body = full.text || full.html || "";
+
+      if (isBounce) {
+        const parsed = bounces.parseBounce(
+          msg.uid,
+          full.subject,
+          body,
+          full.date ?? undefined
+        );
+        if (parsed) {
+          found.push(parsed);
+          if (autoSuppress && parsed.hard) {
+            await suppression.add(
+              parsed.failedRecipient,
+              "hard_bounce",
+              `SMTP ${parsed.smtpCode} — ${parsed.subject}`
+            );
+            suppressed.push(parsed.failedRecipient);
+          }
+        }
+        continue;
+      }
+
+      const opt = bounces.detectOptOut(
+        msg.uid,
+        full.from,
+        full.subject,
+        body,
+        full.date ?? undefined
+      );
+      if (opt) {
+        optOuts.push(opt);
+        if (autoSuppress && opt.from) {
+          await suppression.add(
+            opt.from,
+            "opt_out",
+            `Matched "${opt.matchedPhrase}" in reply`
+          );
+          suppressed.push(opt.from);
+        }
+      }
+    }
+
+    return {
+      scanned: recent.length,
+      mailbox,
+      bounces: found,
+      optOuts,
+      suppressed,
+    };
+  }
+
+  // ---------- Health ----------
+
   async healthCheck() {
     const result = {
       imap: { ok: false, detail: "", folders: 0 },

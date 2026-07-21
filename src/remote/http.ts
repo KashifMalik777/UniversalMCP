@@ -12,6 +12,8 @@ import express, { Request, Response } from "express";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { createMcpServer } from "../mcp/server.js";
+import { queue } from "../services/queue.service.js";
+import { emailService } from "../services/email.service.js";
 
 const PORT = Number(process.env.MCP_HTTP_PORT ?? 3000);
 const AUTH_TOKEN = process.env.MCP_AUTH_TOKEN;
@@ -124,6 +126,22 @@ async function handleSessionRequest(req: Request, res: Response) {
 
 app.get("/mcp", handleSessionRequest);
 app.delete("/mcp", handleSessionRequest);
+
+// Start the scheduled-send worker. Only the HTTP transport runs it, because
+// that is the long-lived process managed by pm2.
+queue.start(async (payload) => {
+  const result = await emailService.sendEmail({
+    to: payload.to,
+    subject: payload.subject,
+    text: payload.text,
+    html: payload.html,
+    cc: payload.cc,
+    bcc: payload.bcc,
+    replyTo: payload.replyTo,
+    idempotencyKey: payload.idempotencyKey,
+  });
+  return { messageId: result.messageId };
+});
 
 app.listen(PORT, () => {
   console.error(`=== UniversalMCP HTTP transport ===`);
