@@ -280,6 +280,33 @@ export class EmailService {
    * template → validation → suppression → cap/window → idempotency →
    * SMTP → Sent copy → send log.
    */
+  // In-process per-idempotency-key serializer. Two concurrent dispatches with
+  // the same key run strictly one after another, so the second sees the
+  // first's committed send-log record instead of racing the "already sent?"
+  // check. Combined with the single-flight queue, this makes double-sends
+  // impossible in the normal path.
+  private static keyTail = new Map<string, Promise<void>>();
+
+  private async withKeyLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prior = EmailService.keyTail.get(key) ?? Promise.resolve();
+    let resolveMine!: () => void;
+    const mine = new Promise<void>((r) => (resolveMine = r));
+    const chained = prior.then(() => mine);
+    EmailService.keyTail.set(key, chained);
+
+    await prior.catch(() => {});
+    try {
+      return await fn();
+    } finally {
+      resolveMine();
+      chained.finally(() => {
+        if (EmailService.keyTail.get(key) === chained) {
+          EmailService.keyTail.delete(key);
+        }
+      });
+    }
+  }
+
   private async dispatch(params: {
     to: string;
     subject: string;
@@ -366,9 +393,30 @@ export class EmailService {
       warnings.push(msg);
     }
 
-    // 6. Idempotency.
+    // 6. Idempotency (serialized per key so the check-then-write can't race).
     const key = sendLog.buildKey(params.to, subject, params.idempotencyKey);
+
+    return this.withKeyLock(key, async (): Promise<SendResult> => {
     const previous = await sendLog.findRecentSend(key);
+
+    // Optional per-recipient cooldown (belt-and-suspenders; off by default).
+    const cooldownMin = Number(process.env.RECIPIENT_COOLDOWN_MINUTES ?? 0);
+    if (!previous && cooldownMin > 0) {
+      const cutoff = Date.now() - cooldownMin * 60 * 1000;
+      const recent = (await sendLog.readAll()).filter(
+        (e) =>
+          e.status === "sent" &&
+          e.to.trim().toLowerCase() === params.to.trim().toLowerCase() &&
+          new Date(e.timestamp).getTime() >= cutoff
+      );
+      if (recent.length > 0) {
+        throw new SendBlockedError(
+          "RECIPIENT_COOLDOWN",
+          `Refusing to send: already emailed ${params.to} within the last ${cooldownMin} min.`,
+          { last_sent: recent[recent.length - 1].timestamp }
+        );
+      }
+    }
     if (previous) {
       await sendLog.record({
         timestamp: new Date().toISOString(),
@@ -500,6 +548,7 @@ export class EmailService {
     } finally {
       transport.close();
     }
+    });
   }
 
   // ---------- Reading ----------
@@ -885,6 +934,66 @@ export class EmailService {
         subscribed: box.subscribed ?? false,
       }));
     }, "imap:list-folders");
+  }
+
+  /**
+   * Find and optionally remove duplicate copies in the Sent folder — messages
+   * with the same recipient + subject. The earliest copy is always kept.
+   * Defaults to a dry run; pass { apply: true } to actually delete.
+   */
+  async dedupeSent(options: { apply?: boolean } = {}) {
+    const apply = options.apply ?? false;
+
+    const sentPath = await this.withImap(
+      async (client) =>
+        (await this.findMailboxBySpecialUse(client, "\\Sent")) ?? "Sent",
+      "imap:find-sent"
+    );
+
+    return this.withMailbox(sentPath, async (client) => {
+      const groups = new Map<string, { uid: number; date: number; subject: string; to: string }[]>();
+
+      for await (const msg of client.fetch("1:*", { envelope: true, uid: true })) {
+        if (!msg.uid) continue;
+        const to = (msg.envelope?.to?.[0]?.address ?? "").toLowerCase();
+        const subject = msg.envelope?.subject ?? "";
+        const key = `${to}|${subject}`;
+        const date = msg.envelope?.date ? new Date(msg.envelope.date).getTime() : 0;
+        const arr = groups.get(key) ?? [];
+        arr.push({ uid: msg.uid, date, subject, to });
+        groups.set(key, arr);
+      }
+
+      const duplicates: { uid: number; to: string; subject: string }[] = [];
+
+      for (const arr of groups.values()) {
+        if (arr.length < 2) continue;
+        arr.sort((a, b) => a.date - b.date); // earliest first
+        for (const dup of arr.slice(1)) {
+          duplicates.push({ uid: dup.uid, to: dup.to, subject: dup.subject });
+        }
+      }
+
+      let deleted = 0;
+      if (apply && duplicates.length) {
+        for (const d of duplicates) {
+          try {
+            await client.messageDelete(d.uid.toString(), { uid: true });
+            deleted += 1;
+          } catch (err) {
+            console.error(`dedupeSent: failed to delete uid ${d.uid}:`, err);
+          }
+        }
+      }
+
+      return {
+        mailbox: sentPath,
+        applied: apply,
+        duplicateCount: duplicates.length,
+        deleted,
+        duplicates,
+      };
+    });
   }
 
   // ---------- Bounces & opt-outs ----------

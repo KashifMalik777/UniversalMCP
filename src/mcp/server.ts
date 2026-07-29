@@ -19,6 +19,7 @@ import { registerGetThreadTool } from "./tools/get-thread.js";
 import { registerMailboxManageTools } from "./tools/mailbox-manage.js";
 import { registerAttachmentTools } from "./tools/attachments.js";
 import { registerSendHistoryTool } from "./tools/send-history.js";
+import { registerCleanupSentTool } from "./tools/cleanup-sent.js";
 
 /**
  * Build a fully-configured MCP server with every tool registered.
@@ -58,6 +59,7 @@ export function createMcpServer(): McpServer {
   registerMailboxManageTools(server);
   registerGetThreadTool(server);
   registerAttachmentTools(server);
+  registerCleanupSentTool(server);
 
   return server;
 }
